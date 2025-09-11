@@ -175,6 +175,111 @@ bool initiate_connection(int udp_socket, struct sockaddr* peer, struct ClientCon
     return false;
 }
 
+static int window_occupied(struct ClientConnectionState* st) {
+    int c = 0;
+    for(int i = 0; i < SHAM_WIN_SIZE; i++) if(st->buffer[i].in_use) c++;
+    return c;
+}
+
+static int window_full(struct ClientConnectionState* st) {
+    return window_occupied(st) >= SHAM_WIN_SIZE;
+}
+
+static void free_acked(struct ClientConnectionState* st, uint32_t ack_num) {
+    bool new_ack = ack_num > st->last_byte_acked;
+    for(int i = 0; i < SHAM_WIN_SIZE; i++) {
+        if(st->buffer[i].in_use && st->buffer[i].seq_end <= ack_num) {
+            free(st->buffer[i].data);
+            st->buffer[i].data = NULL;
+            st->buffer[i].in_use = 0;
+        }
+    }
+    if (new_ack) {
+        log_event("RCV ACK=%u", ack_num);
+        st->last_byte_acked = ack_num;
+    }
+}
+
+static void send_standalone_ack(int sock, struct sockaddr_in* peer_addr, struct ClientConnectionState* st) {
+    char buf[sizeof(struct sham_header)];
+    struct sham_header* h = (struct sham_header*)buf;
+    size_t free_space = (SERVER_BUFSIZE > server_buffered_bytes) ? (SERVER_BUFSIZE - server_buffered_bytes) : 0;
+    st->server_window_size = (free_space > 0xFFFF) ? 0xFFFF : (uint16_t)free_space;
+    
+    uint32_t ack_num = st->recv_next;
+    uint16_t window_size = st->server_window_size;
+
+    h->seq_num = htonl(st->next_send_seq);
+    h->ack_num = htonl(ack_num);
+    h->flags = htons(ACK);
+    h->window_size = htons(window_size);
+    sendto(sock, buf, sizeof(buf), 0, (struct sockaddr*)peer_addr, sizeof(*peer_addr));
+    log_event("SND ACK=%u WIN=%u", ack_num, window_size);
+}
+
+static int send_data_line(int sock, struct sockaddr_in* peer_addr,
+                          struct ClientConnectionState* st, const char* line) {
+    if(window_full(st)) return 0;
+    size_t payload_len = strlen(line);
+    if(payload_len == 0) return 0;
+    if(payload_len > (BUFFER_SIZE - sizeof(struct sham_header)))
+        payload_len = BUFFER_SIZE - sizeof(struct sham_header);
+
+    uint32_t bytes_in_flight = 0;
+    if (st->last_byte_sent >= st->last_byte_acked)
+        bytes_in_flight = st->last_byte_sent - st->last_byte_acked;
+    if (bytes_in_flight + (uint32_t)payload_len > st->client_window_size) return 0;
+
+    size_t free_space = (SERVER_BUFSIZE > server_buffered_bytes) ? (SERVER_BUFSIZE - server_buffered_bytes) : 0;
+    st->server_window_size = (free_space > 0xFFFF) ? 0xFFFF : (uint16_t)free_space;
+
+    int slot = -1;
+    for(int i=0; i<SHAM_WIN_SIZE; i++) if(!st->buffer[i].in_use){ slot=i; break; }
+    if(slot == -1) return 0;
+
+    int total_len = sizeof(struct sham_header) + (int)payload_len;
+    char* buf = (char*)malloc(total_len);
+    if(!buf) return -1;
+
+    struct sham_header* h = (struct sham_header*)buf;
+    uint32_t seq = st->next_send_seq;
+    h->seq_num = htonl(seq);
+    h->ack_num = htonl(st->recv_next);
+    h->flags = htons(DATA);
+    h->window_size = htons(st->server_window_size);
+    memcpy(buf + sizeof(struct sham_header), line, payload_len);
+
+    if(sendto(sock, buf, total_len, 0, (struct sockaddr*)peer_addr, sizeof(*peer_addr)) < 0) {
+        perror("sendto data");
+        free(buf);
+        return -1;
+    }
+    log_event("SND DATA SEQ=%u LEN=%zu", seq, payload_len);
+
+    struct UnackedPacket* p = &st->buffer[slot];
+    p->data = buf; p->len = total_len; p->seq_start = seq; p->seq_end = seq + payload_len;
+    p->in_use = 1; p->retransmissions = 0; gettimeofday(&p->sent_at, NULL);
+    st->next_send_seq += payload_len; st->last_byte_sent = st->next_send_seq - 1;
+    return 1;
+}
+
+static void maybe_retransmit(int sock, struct sockaddr_in* peer_addr, struct ClientConnectionState* st) {
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    for (int i = 0; i < SHAM_WIN_SIZE; i++) {
+        if (!st->buffer[i].in_use) continue;
+        struct UnackedPacket* p = &st->buffer[i];
+        long ms = (now.tv_sec - p->sent_at.tv_sec) * 1000L + (now.tv_usec - p->sent_at.tv_usec) / 1000L;
+        if (ms >= TIMEOUT) {
+            log_event("TIMEOUT SEQ=%u", p->seq_start);
+            sendto(sock, p->data, p->len, 0, (struct sockaddr*)peer_addr, sizeof(*peer_addr));
+            log_event("RETX DATA SEQ=%u LEN=%d", p->seq_start, p->len - (int)sizeof(struct sham_header));
+            gettimeofday(&p->sent_at, NULL);
+            p->retransmissions++;
+        }
+    }
+}
+
 int main(int argc, char* argv[]) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <listen-ip> <port> [--chat] [loss_rate]\n", argv[0]);
