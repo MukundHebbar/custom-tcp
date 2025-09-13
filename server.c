@@ -280,6 +280,320 @@ static void maybe_retransmit(int sock, struct sockaddr_in* peer_addr, struct Cli
     }
 }
 
+static void handle_incoming(int sock, struct sockaddr_in* peer_addr, struct ClientConnectionState* st);
+static void chat_loop(int udp_socket, struct sockaddr_in* peer_addr);
+static void initiate_termination(int udp_socket, struct sockaddr_in* peer_addr, struct ClientConnectionState* st);
+static void handle_termination_request(int udp_socket, struct sockaddr_in* peer_addr, struct ClientConnectionState* st, struct sham_header* initial_fin);
+
+static void handle_incoming(int sock, struct sockaddr_in* peer_addr, struct ClientConnectionState* st) {
+    char buf[BUFFER_SIZE];
+    struct sockaddr_in from;
+    socklen_t flen = sizeof(from);
+    int n = recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr*)&from, &flen);
+    if (n < (int)sizeof(struct sham_header)) return;
+
+    struct sham_header* h = (struct sham_header*)buf;
+    uint16_t flags = ntohs(h->flags);
+    uint32_t seq = ntohl(h->seq_num);
+    uint32_t ack = ntohl(h->ack_num);
+
+    uint16_t new_client_window = ntohs(h->window_size);
+    
+    if (flags == FIN || flags == FIN_ACK) {
+        if (st->state == ESTABLISHED) {
+            handle_termination_request(sock, peer_addr, st, h);
+        }
+        return;
+    }
+    if (st->client_window_size != new_client_window) {
+        log_event("FLOW WIN UPDATE client_win=%u", new_client_window);
+    }
+    st->client_window_size = new_client_window;
+    
+    free_acked(st, ack);
+
+    int data_len = n - (int)sizeof(struct sham_header);
+    if ((flags == DATA || flags == (DATA | ACK)) && data_len > 0) {
+        log_event("RCV DATA SEQ=%u LEN=%d", seq, data_len);
+
+        if (seq == st->recv_next) {
+            if (g_chat_mode) {
+                char print_buf[data_len + 1];
+                memcpy(print_buf, buf + sizeof(struct sham_header), data_len);
+                print_buf[data_len] = '\0';
+                printf("%s\n", print_buf);
+            } else if (writefile) {
+                fwrite(buf + sizeof(struct sham_header), 1, data_len, writefile);
+            }
+            st->recv_next += (uint32_t)data_len;
+
+            while (recv_buf_head && recv_buf_head->seq_num == (int)st->recv_next) {
+                struct recv_buffer *node = recv_buf_head;
+                int p_len = node->size - (int)sizeof(struct sham_header);
+
+                if (g_chat_mode) {
+                    char print_buf[p_len + 1];
+                    memcpy(print_buf, node->packet + sizeof(struct sham_header), p_len);
+                    print_buf[p_len] = '\0';
+                    printf("%s\n", print_buf);
+                } else if (writefile) {
+                    fwrite(node->packet + sizeof(struct sham_header), 1, p_len, writefile);
+                }
+
+                st->recv_next += (uint32_t)p_len;
+                if (server_buffered_bytes >= (size_t)p_len) server_buffered_bytes -= (size_t)p_len;
+                else server_buffered_bytes = 0;
+
+                recv_buf_head = node->next;
+                free(node->packet);
+                free(node);
+            }
+
+            if (g_chat_mode) {
+                fflush(stdout);
+            } else if (writefile) {
+                fflush(writefile);
+            }
+            send_standalone_ack(sock, peer_addr, st);
+
+        } else if (seq > st->recv_next) {
+            struct recv_buffer *it = recv_buf_head;
+            bool duplicate = false;
+            while (it) {
+                if (it->seq_num == (int)seq) { duplicate = true; break; }
+                it = it->next;
+            }
+
+            if (!duplicate) {
+                size_t free_space = (SERVER_BUFSIZE > server_buffered_bytes) ? (SERVER_BUFSIZE - server_buffered_bytes) : 0;
+                if ((size_t)data_len > free_space) {
+                    log_event("DROP DATA SEQ=%u LEN=%d REASON=NoRecvBufferSpace", seq, data_len);
+                } else {
+                    struct recv_buffer *node = malloc(sizeof(*node));
+                    node->packet = malloc(n);
+                    if (node && node->packet) {
+                        node->seq_num = (int)seq;
+                        node->size = n;
+                        memcpy(node->packet, buf, n);
+                        if (!recv_buf_head || node->seq_num < recv_buf_head->seq_num) {
+                            node->next = recv_buf_head;
+                            recv_buf_head = node;
+                        } else {
+                            struct recv_buffer *prev = recv_buf_head;
+                            while (prev->next && prev->next->seq_num < node->seq_num) prev = prev->next;
+                            node->next = prev->next;
+                            prev->next = node;
+                        }
+                        server_buffered_bytes += (size_t)data_len;
+                    } else {
+                        if (node) free(node);
+                    }
+                }
+            }
+            send_standalone_ack(sock, peer_addr, st);
+        } else {
+            send_standalone_ack(sock, peer_addr, st);
+        }
+    }
+}
+
+static void chat_loop(int udp_socket, struct sockaddr_in* peer_addr) {
+    printf("=== Event loop started. Type /quit to exit ===\n");
+    char line[BUFFER_SIZE];
+    char waste_buffer[BUFFER_SIZE+100];
+    
+    while(1) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(udp_socket, &rfds);
+        FD_SET(STDIN_FILENO, &rfds);
+        int maxfd = (udp_socket > STDIN_FILENO ? udp_socket : STDIN_FILENO) + 1;
+
+        struct timeval tv = { .tv_sec = TIMEOUT / 1000, .tv_usec = (TIMEOUT % 1000) * 1000 };
+
+        int sel = select(maxfd, &rfds, NULL, NULL, &tv);
+        if (sel < 0) {
+            if (errno == EINTR) continue;
+            perror("select main loop");
+            break;
+        }
+        
+        if (sel == 0 || FD_ISSET(STDIN_FILENO, &rfds)) {
+            while (stdin_buffer_len > 0) {
+                const char* data_to_send = stdin_buffer[stdin_buffer_len - 1];
+                int send_res = send_data_line(udp_socket, peer_addr, &server_state, data_to_send);
+                if (send_res > 0) {
+                    free(stdin_buffer[--stdin_buffer_len]);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if (sel > 0) {
+            if (FD_ISSET(udp_socket, &rfds)) {
+               if(bernoulli_trial(loss_rate)) {
+                   struct sockaddr_in from;
+                   socklen_t flen = sizeof(from);
+                   int rn = recvfrom(udp_socket, waste_buffer, sizeof(waste_buffer), 0, (struct sockaddr*)&from, &flen);
+                   if (rn >= (int)sizeof(struct sham_header)) {
+                       struct sham_header *hdr = (struct sham_header*)waste_buffer;
+                       uint16_t flags = ntohs(hdr->flags);
+                       uint32_t seq = ntohl(hdr->seq_num);
+                       const char *flag_str = "UNKNOWN";
+                       switch (flags) {
+                           case SYN: flag_str = "SYN"; break;
+                           case SYN_ACK: flag_str = "SYN-ACK"; break;
+                           case ACK: flag_str = "ACK"; break;
+                           case FIN: flag_str = "FIN"; break;
+                           case DATA: flag_str = "DATA"; break;
+                           default: break;
+                       }
+                       log_event("DROP %s SEQ=%u", flag_str, seq);
+                   } else {
+                       log_event("DROP UNKNOWN SEQ=0");
+                   }
+               } else {
+                   handle_incoming(udp_socket, peer_addr, &server_state);
+               }
+            }
+            if (FD_ISSET(STDIN_FILENO, &rfds)) {
+                if (!fgets(line, sizeof(line), stdin)) {
+                    printf("EOF on stdin\n");
+                    break;
+                }
+                size_t L = strlen(line);
+                if (L > 0 && line[L-1] == '\n') line[L-1] = '\0';
+                if (strcmp(line, "/quit") == 0) break;
+                
+                if (stdin_buffer_len < stdin_buffer_size) {
+                    stdin_buffer[stdin_buffer_len++] = strdup(line);
+                } else {
+                    printf("Error: Chat input buffer full. Message dropped.\n");
+                }
+                while (stdin_buffer_len > 0) {
+                    const char* data_to_send = stdin_buffer[stdin_buffer_len - 1];
+                    int send_res = send_data_line(udp_socket, peer_addr, &server_state, data_to_send);
+                    if (send_res > 0) {
+                        free(stdin_buffer[--stdin_buffer_len]);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if (sel == 0) {
+            maybe_retransmit(udp_socket, peer_addr, &server_state);
+        }
+    }
+    printf("Event loop ended.\n");
+}
+
+static void initiate_termination(int udp_socket, struct sockaddr_in* peer_addr, struct ClientConnectionState* st) {
+    printf("Initiating connection termination...\n");
+
+    struct sham_header fin_pkt;
+    fin_pkt.seq_num = htonl(st->next_send_seq);
+    fin_pkt.ack_num = htonl(st->recv_next);
+    fin_pkt.flags = htons(FIN);
+    fin_pkt.window_size = htons(st->server_window_size);
+
+    sendto(udp_socket, &fin_pkt, sizeof(fin_pkt), 0, (struct sockaddr*)peer_addr, sizeof(*peer_addr));
+    log_event("SND FIN SEQ=%u", st->next_send_seq);
+    st->state = FIN_WAIT_1;
+
+    for (int i = 0; i < 10; i++) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(udp_socket, &rfds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = TIMEOUT * 1000 };
+
+        if (select(udp_socket + 1, &rfds, NULL, NULL, &tv) > 0) {
+            char rcv_buf[BUFFER_SIZE];
+            int n = recvfrom(udp_socket, rcv_buf, sizeof(rcv_buf), 0, NULL, NULL);
+            if (n < (int)sizeof(struct sham_header)) continue;
+            
+            struct sham_header* h = (struct sham_header*)rcv_buf;
+            uint16_t flags = ntohs(h->flags);
+            uint32_t seq = ntohl(h->seq_num);
+            uint32_t ack = ntohl(h->ack_num);
+
+            if (st->state == FIN_WAIT_1 && (flags == ACK || flags == FIN_ACK) && ack == st->next_send_seq + 1) {
+                log_event("RCV ACK FOR FIN ACK=%u", ack);
+                st->state = FIN_WAIT_2;
+            }
+            if (st->state == FIN_WAIT_2 && (flags == FIN || flags == FIN_ACK)) {
+                log_event("RCV FIN SEQ=%u", seq);
+                st->recv_next = seq + 1;
+                printf("Connection terminated successfully.\n");
+                send_standalone_ack(udp_socket, peer_addr, st);
+                close(udp_socket);
+                fclose(server_logs);
+                exit(0);
+            }
+        } else {
+            if (st->state == FIN_WAIT_1) {
+                log_event("TIMEOUT waiting for FIN-ACK, resending FIN");
+                sendto(udp_socket, &fin_pkt, sizeof(fin_pkt), 0, (struct sockaddr*)peer_addr, sizeof(*peer_addr));
+            }
+        }
+    }
+
+    fprintf(stderr, "Termination handshake failed.\n");
+    close(udp_socket);
+    fclose(server_logs);
+    exit(1);
+}
+
+static void handle_termination_request(int udp_socket, struct sockaddr_in* peer_addr, struct ClientConnectionState* st, struct sham_header* initial_fin) {
+    printf("Peer initiated connection termination...\n");
+    
+    uint32_t fin_seq = ntohl(initial_fin->seq_num);
+    log_event("RCV FIN SEQ=%u", fin_seq);
+    st->recv_next = fin_seq + 1;
+    send_standalone_ack(udp_socket, peer_addr, st);
+    st->state = CLOSE_WAIT;
+
+    struct sham_header fin_pkt;
+    st->next_send_seq++;
+    fin_pkt.seq_num = htonl(st->next_send_seq);
+    fin_pkt.ack_num = htonl(st->recv_next);
+    fin_pkt.flags = htons(FIN);
+    fin_pkt.window_size = htons(st->server_window_size);
+    sendto(udp_socket, &fin_pkt, sizeof(fin_pkt), 0, (struct sockaddr*)peer_addr, sizeof(*peer_addr));
+    log_event("SND FIN SEQ=%u", st->next_send_seq);
+    st->state = LAST_ACK;
+
+    for (int i = 0; i < 10; i++) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(udp_socket, &rfds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = TIMEOUT * 1000 };
+
+        if (select(udp_socket + 1, &rfds, NULL, NULL, &tv) > 0) {
+            char rcv_buf[BUFFER_SIZE];
+            int n = recvfrom(udp_socket, rcv_buf, sizeof(rcv_buf), 0, NULL, NULL);
+            if (n < (int)sizeof(struct sham_header)) continue;
+
+            struct sham_header* h = (struct sham_header*)rcv_buf;
+            if (ntohs(h->flags) == ACK && ntohl(h->ack_num) == st->next_send_seq + 1) {
+                log_event("RCV FINAL ACK ACK=%u", ntohl(h->ack_num));
+                printf("Connection terminated successfully.\n");
+                close(udp_socket);
+                fclose(server_logs);
+                exit(0);
+            }
+        } else {
+            log_event("TIMEOUT waiting for final ACK, resending FIN");
+            sendto(udp_socket, &fin_pkt, sizeof(fin_pkt), 0, (struct sockaddr*)peer_addr, sizeof(*peer_addr));
+        }
+    }
+    fprintf(stderr, "Termination handshake failed (no final ACK).\n");
+    close(udp_socket);
+    fclose(server_logs);
+    exit(1);
+}
+
 int main(int argc, char* argv[]) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <listen-ip> <port> [--chat] [loss_rate]\n", argv[0]);
@@ -363,7 +677,9 @@ int main(int argc, char* argv[]) {
         printf("Chat mode active. Incoming data will be printed to terminal.\n");
     }
 
-    // Placeholders for subsequent phases
+    chat_loop(udp_rx_socket, &peer);
+    initiate_termination(udp_rx_socket, &peer, &server_state);
+
     if (!g_chat_mode && writefile) {
         fclose(writefile);
     }
